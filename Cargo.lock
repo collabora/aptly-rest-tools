@@ -4624,9 +4624,11 @@ dependencies = [
  "aptly-rest",
  "async-trait",
  "backoff",
+ "chrono",
  "color-eyre",
  "debian-packaging",
  "futures",
+ "getrandom 0.3.4",
  "http 1.4.2",
  "once_cell",
  "reqwest",
@@ -4635,6 +4637,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "wiremock",
 ]
 
 [[package]]
