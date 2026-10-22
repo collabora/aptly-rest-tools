@@ -34,6 +34,8 @@ pub struct RepoPackagesDeleteOpts {
 pub struct RepoPackagesSyncOpts {
     #[clap(long, short = 'n', default_value_t)]
     dry_run: bool,
+    #[clap(long, default_value_t)]
+    no_removals: bool,
     /// Treat the source as a mirror instead of a repo
     #[clap(long)]
     from_mirror: bool,
@@ -160,13 +162,16 @@ impl RepoPackagesCommand {
 
                 // Add everything in src not in dst
                 let dst_set: std::collections::HashSet<&AptlyKey> = dst_keys.iter().collect();
-                let src_set: std::collections::HashSet<&AptlyKey> = src_keys.iter().collect();
 
                 let to_add: Vec<&AptlyKey> =
                     src_keys.iter().filter(|k| !dst_set.contains(*k)).collect();
                 // Remove everything that's in dst but not src
-                let to_remove: Vec<&AptlyKey> =
-                    dst_keys.iter().filter(|k| !src_set.contains(*k)).collect();
+                let to_remove: Vec<&AptlyKey> = if s.no_removals {
+                    vec![]
+                } else {
+                    let src_set: std::collections::HashSet<&AptlyKey> = src_keys.iter().collect();
+                    dst_keys.iter().filter(|k| !src_set.contains(*k)).collect()
+                };
 
                 for k in &to_add {
                     info!("Adding: {k}");
