@@ -1,4 +1,5 @@
 use backoff::{Error as BackoffError, ExponentialBackoff};
+use chrono::{DateTime, Utc};
 use color_eyre::{
     eyre::{bail, ensure, eyre, Context},
     Report, Result,
@@ -815,11 +816,16 @@ impl<F: Future<Output = Result<()>>> UploadTaskRunner<F> {
     }
 
     async fn wait_for_remaining_tasks(&mut self) -> Result<()> {
+        let mut first_error = None;
         while let Some(result) = self.futures.next().await {
-            result?;
+            if let Err(err) = result {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
         }
 
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -835,6 +841,14 @@ pub struct UploadOptions {
 
 fn is_reqwest_error_retriable(e: &reqwest::Error) -> bool {
     !e.status().as_ref().is_some_and(StatusCode::is_client_error)
+}
+
+fn upload_dir_name(prefix: &str, time: DateTime<Utc>, suffix: u128) -> String {
+    format!(
+        "{}-{}-{suffix:032x}",
+        prefix.replace(|c: char| !c.is_alphanumeric() && c != '-' && c != '_', "-"),
+        time.format("%Y%m%dT%H%M%SZ")
+    )
 }
 
 #[derive(Debug)]
@@ -1060,26 +1074,20 @@ impl SyncActions {
         Ok(())
     }
 
+    /// Apply the actions using a uniquely named upload directory based on `upload_prefix`.
+    ///
+    /// Pre-import failures trigger best-effort cleanup; after an import request is sent,
+    /// the directory is left to aptly, even if the request fails.
     #[tracing::instrument(skip_all)]
-    pub async fn apply(&self, upload_dir: &str, upload_options: &UploadOptions) -> Result<()> {
+    pub async fn apply(&self, upload_prefix: &str, upload_options: &UploadOptions) -> Result<()> {
         if self.actions.is_empty() {
             info!("Nothing to do.");
             return Ok(());
         }
 
-        if let Err(err) = self
-            .aptly
-            .files()
-            .directory(upload_dir.to_owned())
-            .delete()
-            .await
-        {
-            if let AptlyRestError::Request(inner) = &err {
-                if inner.status() != Some(http::StatusCode::NOT_FOUND) {
-                    return Err(err.into());
-                }
-            }
-        }
+        let mut suffix = [0; 16];
+        getrandom::fill(&mut suffix).wrap_err("Failed to generate random suffix")?;
+        let upload_dir = upload_dir_name(upload_prefix, Utc::now(), u128::from_ne_bytes(suffix));
 
         let mut uploaded_packages = 0;
         let mut to_remove = HashSet::<AptlyKey>::new();
@@ -1087,60 +1095,86 @@ impl SyncActions {
 
         let mut uploads = UploadTaskRunner::new(upload_options.max_parallel)?;
 
-        for action in &self.actions {
-            uploads.check_finished_tasks()?;
+        let upload_result: Result<()> = async {
+            for action in &self.actions {
+                uploads.check_finished_tasks()?;
 
-            match action {
-                SyncAction::AddDeb { key, location, .. } => {
-                    uploads
-                        .push_when_space_available(
-                            self.upload_file(upload_dir.to_owned(), location),
-                        )
-                        .await?;
-                    uploaded_packages += 1;
-                    self.pool_packages.add_package_file(key.clone(), location)?;
-                }
-                SyncAction::AddDsc {
-                    key,
-                    dsc_location,
-                    referenced_locations,
-                    ..
-                } => {
-                    for location in std::iter::once(dsc_location).chain(referenced_locations) {
+                match action {
+                    SyncAction::AddDeb { key, location, .. } => {
                         uploads
                             .push_when_space_available(
                                 self.upload_file(upload_dir.to_owned(), location),
                             )
                             .await?;
+                        uploaded_packages += 1;
+                        self.pool_packages.add_package_file(key.clone(), location)?;
                     }
+                    SyncAction::AddDsc {
+                        key,
+                        dsc_location,
+                        referenced_locations,
+                        ..
+                    } => {
+                        for location in std::iter::once(dsc_location).chain(referenced_locations) {
+                            uploads
+                                .push_when_space_available(
+                                    self.upload_file(upload_dir.to_owned(), location),
+                                )
+                                .await?;
+                        }
 
-                    uploaded_packages += 1;
-                    self.pool_packages
-                        .add_package_file(key.clone(), dsc_location)?;
-                }
-                SyncAction::AddPoolPackage(key) => {
-                    to_reuse.insert(key.clone());
-                }
-                SyncAction::RemoveAptly(key) => {
-                    to_remove.insert(key.clone());
+                        uploaded_packages += 1;
+                        self.pool_packages
+                            .add_package_file(key.clone(), dsc_location)?;
+                    }
+                    SyncAction::AddPoolPackage(key) => {
+                        to_reuse.insert(key.clone());
+                    }
+                    SyncAction::RemoveAptly(key) => {
+                        to_remove.insert(key.clone());
+                    }
                 }
             }
+            Ok(())
         }
+        .await;
 
-        uploads.wait_for_remaining_tasks().await?;
+        let remaining_result = uploads.wait_for_remaining_tasks().await;
+        let prepare_result: Result<()> = async {
+            upload_result?;
+            remaining_result?;
 
-        if !to_reuse.is_empty() {
-            info!(
-                "Adding {} package(s) from pool to repository...",
-                to_reuse.len()
-            );
+            if !to_reuse.is_empty() {
+                info!(
+                    "Adding {} package(s) from pool to repository...",
+                    to_reuse.len()
+                );
 
-            self.aptly
-                .repo(&self.repo)
-                .packages()
-                .add(&to_reuse)
-                .await?;
-            info!("Complete.");
+                self.aptly
+                    .repo(&self.repo)
+                    .packages()
+                    .add(&to_reuse)
+                    .await?;
+                info!("Complete.");
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = prepare_result {
+            if let Err(cleanup_err) = self
+                .aptly
+                .files()
+                .directory(upload_dir.clone())
+                .delete()
+                .await
+            {
+                if !matches!(&cleanup_err, AptlyRestError::Request(inner) if inner.status() == Some(StatusCode::NOT_FOUND))
+                {
+                    warn!("Failed to clean up upload directory {upload_dir}: {cleanup_err}");
+                }
+            }
+            return Err(err);
         }
 
         if uploaded_packages != 0 {
@@ -1153,8 +1187,12 @@ impl SyncActions {
                 .aptly
                 .repo(&self.repo)
                 .files()
-                .add_directory(upload_dir, &Default::default())
-                .await?;
+                .add_directory(&upload_dir, &Default::default())
+                .await
+                .wrap_err_with(|| {
+                    warn!("Import request failed; upload directory {upload_dir} was retained");
+                    format!("Import failed; upload directory {upload_dir} was retained")
+                })?;
             debug!(?response);
 
             let warnings = response.report().warnings();
@@ -1166,8 +1204,11 @@ impl SyncActions {
             }
 
             if !response.failed_files.is_empty() {
-                error!("{} file(s) failed.", response.failed_files.len());
-                bail!("Upload failed");
+                error!(
+                    "{} file(s) failed; upload directory {upload_dir} was retained",
+                    response.failed_files.len()
+                );
+                bail!("Import failed; upload directory {upload_dir} was retained");
             }
 
             info!("Complete.");
@@ -1309,4 +1350,186 @@ pub async fn sync(
     info!(" == Actions calculated == ");
 
     Ok(actions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use std::time::{Duration, Instant};
+    use wiremock::{
+        matchers::{method, path_regex},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    #[test]
+    fn upload_directory_name_is_safe_and_distinct() {
+        let time = Utc.with_ymd_and_hms(2026, 1, 29, 7, 12, 58).unwrap();
+        assert_eq!(
+            upload_dir_name("apt2aptly-foo/bar.baz_qux", time, 15),
+            "apt2aptly-foo-bar-baz_qux-20260129T071258Z-0000000000000000000000000000000f"
+        );
+        assert_ne!(
+            upload_dir_name("obs2aptly", time, 1),
+            upload_dir_name("obs2aptly", time, 2)
+        );
+    }
+
+    fn actions_for_file(server: &MockServer, path: PathBuf) -> SyncActions {
+        let aptly = AptlyRest::new(server.uri().parse().unwrap());
+        let pool = PoolPackagesCache::new(aptly.clone());
+        pool.packages_by_name
+            .write()
+            .unwrap()
+            .insert("example".to_owned(), HashSet::new());
+        let mut actions = SyncActions::new(aptly, "repo".to_owned(), pool);
+        actions.actions.push(SyncAction::AddDeb {
+            key: "Pamd64 example 1.0 abcd".parse().unwrap(),
+            location: OriginLocation::Path(path),
+            match_existing: MatchPoolPackageBy::KeyOnly,
+        });
+        actions
+    }
+
+    async fn mount_upload(server: &MockServer, delay: Duration) {
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/api/files/[^/]+$"))
+            .respond_with(ResponseTemplate::new(200).set_delay(delay))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn successful_import_uses_distinct_directories_without_deleting() {
+        let server = MockServer::start().await;
+        mount_upload(&server, Duration::ZERO).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/api/repos/repo/file/[^/]+$"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"FailedFiles":[],"Report":{"Warnings":[],"Added":[],"Removed":[]}}"#,
+                "application/json",
+            ))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let actions = actions_for_file(&server, file.path().to_owned());
+        let opts = UploadOptions { max_parallel: 2 };
+        actions.apply("apt2aptly-dist", &opts).await.unwrap();
+        actions.apply("apt2aptly-dist", &opts).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 4);
+        let dirs: Vec<_> = requests
+            .iter()
+            .filter(|r| r.url.path().starts_with("/api/files/"))
+            .map(|r| r.url.path().rsplit('/').next().unwrap())
+            .collect();
+        assert_eq!(dirs.len(), 2);
+        assert_ne!(dirs[0], dirs[1]);
+        for dir in dirs {
+            assert!(dir.starts_with("apt2aptly-dist-"));
+            assert!(requests
+                .iter()
+                .any(|r| r.url.path() == format!("/api/repos/repo/file/{dir}")
+                    && !r.url.query_pairs().any(|(key, _)| key == "noRemove")));
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_failure_waits_for_other_uploads_then_cleans_up() {
+        let server = MockServer::start().await;
+        mount_upload(&server, Duration::from_millis(200)).await;
+        Mock::given(method("DELETE"))
+            .and(path_regex(r"^/api/files/[^/]+$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut actions = actions_for_file(&server, file.path().to_owned());
+        actions.actions.push(SyncAction::AddDeb {
+            key: "Pamd64 example 1.0 dcba".parse().unwrap(),
+            location: OriginLocation::Path(file.path().with_extension("missing")),
+            match_existing: MatchPoolPackageBy::KeyOnly,
+        });
+        let start = Instant::now();
+        assert!(actions
+            .apply("obs2aptly", &UploadOptions { max_parallel: 2 })
+            .await
+            .is_err());
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].url.path(), requests[1].url.path());
+        assert_eq!(requests[1].method.as_str(), "DELETE");
+    }
+
+    #[tokio::test]
+    async fn import_errors_keep_directory_and_report_its_name() {
+        for body in [
+            None,
+            Some(
+                r#"{"FailedFiles":["example.deb"],"Report":{"Warnings":[],"Added":[],"Removed":[]}}"#,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            mount_upload(&server, Duration::ZERO).await;
+            let response = match body {
+                Some(body) => ResponseTemplate::new(200).set_body_raw(body, "application/json"),
+                None => ResponseTemplate::new(500),
+            };
+            Mock::given(method("POST"))
+                .and(path_regex(r"^/api/repos/repo/file/[^/]+$"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let actions = actions_for_file(&server, file.path().to_owned());
+            let err = actions
+                .apply("obs2aptly", &UploadOptions { max_parallel: 1 })
+                .await
+                .unwrap_err();
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 2);
+            let dir = requests[0].url.path().rsplit('/').next().unwrap();
+            assert!(err.to_string().contains(dir));
+            assert!(dir.starts_with("obs2aptly-"));
+            assert_eq!(
+                requests[1].url.path(),
+                format!("/api/repos/repo/file/{dir}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_add_failure_cleans_up_uploaded_files() {
+        let server = MockServer::start().await;
+        mount_upload(&server, Duration::ZERO).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/api/repos/repo/packages$"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path_regex(r"^/api/files/[^/]+$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut actions = actions_for_file(&server, file.path().to_owned());
+        actions.actions.push(SyncAction::AddPoolPackage(
+            "Pamd64 example 1.0 abcd".parse().unwrap(),
+        ));
+        assert!(actions
+            .apply("obs2aptly", &UploadOptions { max_parallel: 1 })
+            .await
+            .is_err());
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].url.path(), requests[2].url.path());
+        assert_eq!(requests[2].method.as_str(), "DELETE");
+    }
 }
