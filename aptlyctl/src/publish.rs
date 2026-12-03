@@ -47,6 +47,12 @@ pub struct PublishCreateOpts {
     #[clap(long)]
     distribution: Option<String>,
     #[clap(long)]
+    codename: Option<String>,
+    #[clap(long)]
+    label: Option<String>,
+    #[clap(long)]
+    origin: Option<String>,
+    #[clap(long)]
     gpg_key: Option<String>,
     #[clap(long)]
     skip_bz2: bool,
@@ -70,6 +76,12 @@ pub struct PublishTestExistsOpts {
 pub struct PublishUpdateOpts {
     prefix: String,
     distribution: String,
+    #[clap(long)]
+    codename: Option<String>,
+    #[clap(long)]
+    label: Option<String>,
+    #[clap(long)]
+    origin: Option<String>,
     #[clap(long)]
     gpg_key: Option<String>,
     #[clap(long)]
@@ -120,6 +132,9 @@ impl PublishCommand {
                         &publish::PublishOptions {
                             architectures: args.architectures,
                             distribution: args.distribution,
+                            codename: args.codename,
+                            label: args.label,
+                            origin: args.origin,
                             signing: Some(signing),
                             skip_bz2: args.skip_bz2,
                             skip_contents: args.skip_contents,
@@ -177,6 +192,9 @@ impl PublishCommand {
                     .publish_prefix(&args.prefix)
                     .distribution(&args.distribution)
                     .update(&publish::UpdateOptions {
+                        codename: args.codename,
+                        label: args.label,
+                        origin: args.origin,
                         skip_bz2: args.skip_bz2,
                         skip_cleanup: args.skip_cleanup,
                         skip_contents: args.skip_contents,

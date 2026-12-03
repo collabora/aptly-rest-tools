@@ -250,6 +250,8 @@ pub struct PublishOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distribution: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub codename: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
@@ -273,6 +275,12 @@ pub struct PublishOptions {
 pub struct UpdateOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshots: Option<Vec<Source>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codename: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     pub force_overwrite: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signing: Option<Signing>,
