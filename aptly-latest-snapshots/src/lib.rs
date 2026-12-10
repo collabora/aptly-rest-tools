@@ -150,7 +150,7 @@ mod tests {
             )),
         });
 
-        TestServer::new(app).unwrap()
+        TestServer::new(app)
     }
 
     #[tokio::test]
