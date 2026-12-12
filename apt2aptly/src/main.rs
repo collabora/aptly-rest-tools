@@ -341,7 +341,7 @@ async fn sync_dist(
         if !opts.dry_run {
             actions
                 .apply(
-                    "apt2aptly",
+                    &format!("apt2aptly-{}", apt_repo.dist.base_dist()),
                     &UploadOptions {
                         max_parallel: opts.max_parallel,
                     },
