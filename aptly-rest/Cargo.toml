@@ -24,7 +24,7 @@ thiserror = "2.0.12"
 tokio = { version = "1.45.1", features = ["full"] }
 tokio-util = { version = "0.7.15", features = ["compat"] }
 url = { version = "2.5.4", features = ["serde"] }
-walkdir = "2.5.0"
+walkdir = "3.0.0"
 
 [dev-dependencies]
 anyhow = "1.0.98"
