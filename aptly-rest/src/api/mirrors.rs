@@ -430,7 +430,7 @@ impl MirrorEdit<'_> {
                 self.mirror
                     .aptly
                     .client
-                    .post(self.mirror.url())
+                    .put(self.mirror.url())
                     .json(&self.request),
             )
             .await?;
