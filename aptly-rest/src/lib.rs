@@ -1,3 +1,5 @@
+use std::fmt;
+
 use api::{
     files::FilesApi,
     mirrors::{Mirror, MirrorApi},
@@ -25,10 +27,23 @@ pub enum AptlyRestError {
     InvalidAuthToken(#[from] header::InvalidHeaderValue),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AptlyRest {
     client: reqwest::Client,
     url: Url,
+}
+
+impl fmt::Debug for AptlyRest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut url = self.url.clone();
+        if url.password().is_some() {
+            let _ = url.set_password(Some("***"));
+        }
+        f.debug_struct("AptlyRest")
+            .field("client", &self.client)
+            .field("url", &url)
+            .finish()
+    }
 }
 
 impl AptlyRest {
@@ -41,7 +56,9 @@ impl AptlyRest {
 
     pub fn new_with_token(url: Url, token: &str) -> Result<Self, AptlyRestError> {
         let mut headers = header::HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+        let mut auth_header: header::HeaderValue = format!("Bearer {token}").parse()?;
+        auth_header.set_sensitive(true);
+        headers.insert(header::AUTHORIZATION, auth_header);
 
         Ok(Self {
             client: reqwest::ClientBuilder::new()
@@ -191,5 +208,64 @@ impl AptlyRest {
         T: serde::de::DeserializeOwned,
     {
         Ok(self.send_request(req).await?.json().await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_masks_bearer_token() {
+        let secret = "super-secret-aptly-token";
+        let url = Url::parse("https://repositories.example.org/apertis/_aptly").unwrap();
+        let aptly = AptlyRest::new_with_token(url, secret).unwrap();
+
+        let rendered = format!("{aptly:?}");
+        assert!(
+            !rendered.contains(secret),
+            "Debug output leaked bearer token: {rendered}"
+        );
+        assert!(
+            rendered.contains("Sensitive"),
+            "Expected sensitive header marker in Debug output: {rendered}"
+        );
+    }
+
+    #[test]
+    fn debug_masks_url_password() {
+        let password = "top-secret-url-password";
+        let url = Url::parse(&format!(
+            "https://aptly:{password}@repositories.example.org/_aptly"
+        ))
+        .unwrap();
+        let aptly = AptlyRest::new(url);
+
+        let rendered = format!("{aptly:?}");
+        assert!(
+            !rendered.contains(password),
+            "Debug output leaked URL password: {rendered}"
+        );
+        assert!(
+            rendered.contains("***"),
+            "Expected redacted password marker in Debug output: {rendered}"
+        );
+        // Stored URL keeps the real credentials for requests.
+        assert_eq!(aptly.url.password(), Some(password));
+    }
+
+    #[test]
+    fn debug_masks_both_token_and_url_password() {
+        let password = "url-secret-password";
+        let token = "bearer-secret-token";
+        let url = Url::parse(&format!(
+            "https://aptly:{password}@repositories.example.org/_aptly"
+        ))
+        .unwrap();
+        let aptly = AptlyRest::new_with_token(url, token).unwrap();
+
+        let rendered = format!("{aptly:?}");
+        assert!(!rendered.contains(password));
+        assert!(!rendered.contains(token));
     }
 }
